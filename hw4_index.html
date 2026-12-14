@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <link rel="icon" href="data:,">  <!-- иначе браузер просит favicon.ico и получает 404 -->
+  <title>Агент поддержки «Термос»: память и поток</title>
+  <style>
+    body { margin: 0 auto; max-width: 660px; padding: 16px; font: 16px/1.5 system-ui, sans-serif; }
+    h1 { font-size: 20px; margin-bottom: 4px; }
+    .subtitle { margin-top: 0; color: #555; }
+    .modes { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; margin: 10px 0 2px; }
+    .modes label { display: flex; gap: 6px; align-items: center; font-size: 14px; }
+    .modes input:disabled + span { color: #777; }
+    .hint { margin: 0 0 10px; font-size: 12px; color: #777; }
+    #dialog { display: flex; flex-direction: column; gap: 8px; }
+    .message { padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; }
+    .user { align-self: flex-end; background: #dcebff; }
+    .agent { align-self: flex-start; background: #f1f1f1; }
+    .error { background: #fdd8d8; }
+    .found { font-size: 13px; color: #555; background: #fbfbfb; border-left: 3px solid #bbb;
+             padding: 6px 10px; white-space: pre-wrap; }
+    form { display: flex; gap: 8px; margin-top: 12px; }
+    input[name="question"] { flex: 1; padding: 8px; font: inherit; }
+  </style>
+</head>
+<body>
+  <h1>Агент поддержки «Термос»</h1>
+  <p class="subtitle">Отвечает по памяти: ищет по смыслу и по связям. Ответ появляется по мере генерации.</p>
+
+  <div class="modes">
+    <label title="Всегда включён: связям нужна точка старта">
+      <input type="checkbox" id="meaning" checked disabled><span>Поиск по смыслу</span>
+    </label>
+    <label>
+      <input type="checkbox" id="graph" checked><span>Связи</span>
+    </label>
+  </div>
+  <p class="hint">Выключите «Связи» — и агент увидит только найденное по смыслу.</p>
+
+  <div id="dialog"></div>
+  <form id="ask">
+    <input name="question" autocomplete="off" placeholder="Задайте вопрос" required>
+    <button>Спросить</button>
+  </form>
+
+  <script>
+    const dialog = document.getElementById("dialog");
+    const form = document.getElementById("ask");
+    const input = form.querySelector("input");
+    const button = form.querySelector("button");
+    const graph = document.getElementById("graph");
+    const FRAME_END = "\n\n";  // пустая строка закрывает кадр SSE
+
+    function addMessage(role, text) {
+      const node = document.createElement("div");
+      node.className = "message " + role;
+      node.textContent = text;
+      dialog.append(node);
+      return node;
+    }
+
+    // Событие found: что нашёл поиск. Имена и строки связей пишем текстом.
+    function renderFound(data, box) {
+      const meaning = (data.by_meaning || []).map(
+        (hit) => hit.score.toFixed(2) + " " + hit.name
+      );
+      const lines = ["По смыслу: " + meaning.join(" · ")];
+      lines.push(
+        data.by_links && data.by_links.length
+          ? "По связям добавились: " + data.by_links.join(", ")
+          : "По связям: ничего не добавилось"
+      );
+      for (const line of data.relations || []) lines.push(line);
+      box.textContent = lines.join("\n");
+    }
+
+    // Кадр — строки "event: …" и "data: {…}"; data может быть из нескольких строк.
+    function applyFrame(frame, bubble, found) {
+      let event = "message";
+      const data = [];
+      for (const line of frame.split("\n")) {
+        if (line.startsWith("event: ")) event = line.slice(7);
+        if (line.startsWith("data: ")) data.push(line.slice(6));
+      }
+      if (!data.length) return;
+      const payload = JSON.parse(data.join("\n"));
+      if (event === "found") renderFound(payload, found);
+      else if (event === "error") {
+        bubble.classList.add("error");
+        bubble.textContent += payload.text || "Ошибка сервиса модели";
+      } else if (event === "token") bubble.textContent += payload.text || "";
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const question = input.value.trim();
+      if (!question || button.disabled) return;
+      input.value = "";
+      button.disabled = true;
+      addMessage("user", question);
+      const found = document.createElement("div");
+      found.className = "found";
+      dialog.append(found);
+      const bubble = addMessage("agent", "");
+      try {
+        const response = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question, use_graph: graph.checked }),
+        });
+        if (!response.ok) throw new Error("сервер ответил " + response.status);
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          // Хвост после последнего разделителя — недошедший кадр, ждём дальше.
+          const frames = buffer.split(FRAME_END);
+          buffer = frames.pop();
+          for (const frame of frames) applyFrame(frame, bubble, found);
+        }
+      } catch (error) {
+        bubble.classList.add("error");
+        bubble.textContent = "Ошибка: " + error.message;
+      }
+      if (!found.textContent) found.remove();  // поиск не ответил — блок пуст
+      button.disabled = false;
+      input.focus();
+    });
+  </script>
+</body>
+</html>
